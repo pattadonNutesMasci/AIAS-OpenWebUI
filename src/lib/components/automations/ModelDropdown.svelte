@@ -103,7 +103,9 @@
 				>
 					<div class="flex text-black dark:text-gray-100 line-clamp-1">
 						<img
-							src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${encodeURIComponent(model.id)}`}
+							src={model.id?.startsWith('skill/')
+  ? '/skill-icons/masci-logo.jpeg'
+  : `${WEBUI_API_BASE_URL}/models/model/profile/image?id=${encodeURIComponent(model.id)}`}
 							alt={model?.name ?? model.id}
 							class="rounded-full size-5 items-center mr-2"
 							loading="lazy"

@@ -310,3 +310,7 @@ dist
 cypress/videos
 cypress/screenshots
 .vscode/settings.json
+
+# MASCI local backup files
+static/_backup_openwebui_icons/
+*.bak
