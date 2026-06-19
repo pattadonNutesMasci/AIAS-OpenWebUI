@@ -314,3 +314,7 @@ cypress/screenshots
 # MASCI local backup files
 static/_backup_openwebui_icons/
 *.bak
+
+# MASCI local backup files
+static/_backup_openwebui_icons/
+*.bak
