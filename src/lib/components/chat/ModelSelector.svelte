@@ -14,12 +14,44 @@
 
 	export let showSetDefault = true;
 
+	const isSkillModelId = (modelId: string) => {
+		return typeof modelId === 'string' && modelId.startsWith('skill/');
+	};
+
+	const isSkillModel = (model) => {
+		return isSkillModelId(model?.id ?? '');
+	};
+
+	const getSelectableModels = (selectedModelIdx: number) => {
+		// ช่องแรกให้เลือกได้ทุก model รวมถึง skill
+		if (selectedModelIdx === 0) {
+			return $models;
+		}
+
+		// ช่องที่เพิ่มจากปุ่ม Add Model ห้ามเลือก skill
+		return $models.filter((model) => !isSkillModel(model));
+	};
+
+	const canAddModel = () => {
+		const firstModel = selectedModels?.[0] ?? '';
+
+		// ถ้า model แรกเป็น skill ห้าม Add Model
+		return !isSkillModelId(firstModel);
+	};
+
 	const saveDefaultModel = async () => {
 		const hasEmptyModel = selectedModels.filter((it) => it === '');
 		if (hasEmptyModel.length) {
 			toast.error($i18n.t('Choose a model before saving...'));
 			return;
 		}
+
+		// กันไม่ให้ save default เป็นหลาย model ถ้ามี skill ปนอยู่
+		if (selectedModels.length > 1 && selectedModels.some((modelId) => isSkillModelId(modelId))) {
+			toast.error($i18n.t('Skill models must be used alone.'));
+			return;
+		}
+
 		settings.set({ ...$settings, models: selectedModels });
 		await updateUserSettings(localStorage.token, { ui: $settings });
 
@@ -40,13 +72,19 @@
 	};
 
 	$: if (selectedModels.length > 0 && $models.length > 0) {
-		const _selectedModels = selectedModels.map((model) =>
-			$models.map((m) => m.id).includes(model) ? model : ''
-		);
+		const _selectedModels = selectedModels.map((model, idx) => {
+			const selectableModels = getSelectableModels(idx);
+			return selectableModels.map((m) => m.id).includes(model) ? model : '';
+		});
 
 		if (!equal(_selectedModels, selectedModels)) {
 			selectedModels = _selectedModels;
 		}
+	}
+
+	// ถ้า model แรกเป็น skill แล้วเคยมี model ตัวอื่นค้างอยู่ ให้ตัดออก เหลือตัวเดียว
+	$: if (selectedModels.length > 1 && isSkillModelId(selectedModels[0])) {
+		selectedModels = [selectedModels[0]];
 	}
 </script>
 
@@ -58,7 +96,7 @@
 					<Selector
 						id={`${selectedModelIdx}`}
 						placeholder={$i18n.t('Select a model')}
-						items={$models.map((model) => ({
+						items={getSelectableModels(selectedModelIdx).map((model) => ({
 							value: model.id,
 							label: model.name,
 							model: model
@@ -70,7 +108,7 @@
 			</div>
 
 			{#if $user?.role === 'admin' || ($user?.permissions?.chat?.multiple_models ?? true)}
-				{#if selectedModelIdx === 0}
+				{#if selectedModelIdx === 0 && canAddModel()}
 					<div
 						class="  self-center mx-1 disabled:text-gray-600 disabled:hover:text-gray-600 -translate-y-[0.5px]"
 					>
@@ -96,7 +134,7 @@
 							</button>
 						</Tooltip>
 					</div>
-				{:else}
+				{:else if selectedModelIdx !== 0}
 					<div
 						class="  self-center mx-1 disabled:text-gray-600 disabled:hover:text-gray-600 -translate-y-[0.5px]"
 					>

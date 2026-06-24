@@ -2307,8 +2307,30 @@ async def connect_mcp_server(
 
     return client, tool_specs
 
+def is_skill_model_id(model_id):
+    return isinstance(model_id, str) and model_id.startswith("skill/")
+
+
+ 
 
 async def process_chat_payload(request, form_data, user, metadata, model):
+
+    # Skill models must be used alone in multi-model mode.
+    selected_model_ids = []
+
+    if isinstance(form_data.get("models"), list):
+        selected_model_ids = form_data.get("models") or []
+    elif isinstance(form_data.get("model"), list):
+        selected_model_ids = form_data.get("model") or []
+
+    if len(selected_model_ids) > 1 and any(is_skill_model_id(model_id) for model_id in selected_model_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="Skill models must be used alone."
+        )
+
+
+
     # Ensure chat_id is always a string — external API clients may omit it.
     if not isinstance(metadata.get('chat_id'), str):
         metadata['chat_id'] = ''
@@ -2320,14 +2342,26 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # Arena model resolution — pick the sub-model now so all downstream
     # processing (knowledge, capabilities, tools, params) uses its settings
     # instead of the empty arena wrapper.
+
+
+
     if model.get('owned_by') == 'arena':
         arena_model_ids = model.get('info', {}).get('meta', {}).get('model_ids')
         arena_filter_mode = model.get('info', {}).get('meta', {}).get('filter_mode')
+
         if arena_model_ids and arena_filter_mode == 'exclude':
             arena_model_ids = [
                 available_model['id']
                 for available_model in request.app.state.MODELS.values()
-                if available_model.get('owned_by') != 'arena' and available_model['id'] not in arena_model_ids
+                if available_model.get('owned_by') != 'arena'
+                and available_model['id'] not in arena_model_ids
+                and not is_skill_model_id(available_model['id'])
+            ]
+
+        if isinstance(arena_model_ids, list):
+            arena_model_ids = [
+                model_id for model_id in arena_model_ids
+                if not is_skill_model_id(model_id)
             ]
 
         if isinstance(arena_model_ids, list) and arena_model_ids:
@@ -2337,7 +2371,15 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 available_model['id']
                 for available_model in request.app.state.MODELS.values()
                 if available_model.get('owned_by') != 'arena'
+                and not is_skill_model_id(available_model['id'])
             ]
+
+            if not arena_model_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Arena has no non-skill models available."
+                )
+
             selected_model_id = random.choice(arena_model_ids)
 
         selected_model = request.app.state.MODELS.get(selected_model_id)
