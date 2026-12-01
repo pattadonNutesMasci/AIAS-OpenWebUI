@@ -40,6 +40,7 @@ from open_webui.env import (
     RAG_SYSTEM_CONTEXT,
 )
 from open_webui.models.chats import Chats
+from open_webui.models.files import Files
 from open_webui.models.folders import Folders
 from open_webui.models.functions import Functions
 from open_webui.models.models import Models
@@ -74,6 +75,7 @@ from open_webui.socket.main import (
 )
 from open_webui.utils.access_control import has_connection_access, has_permission
 from open_webui.utils.access_control.files import get_accessible_folder_files
+from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.files import (
@@ -1954,6 +1956,620 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
     return form_data
 
 
+_AIAS_QMS_MODEL_HINTS = (
+    'qms2026',
+    'qms_2026',
+    'qms-audit',
+    'qms-deepagent-audit',
+    'skill/qms-auditor-iso-9001-2026',
+)
+_AIAS_QMS_CLAUSE_HINT_RE = re.compile(
+    r'(?:ข้อ|clause|requirement|มาตรา)\s*(?P<clause>A\.\d+(?:\.\d+){0,3}|\d{1,2}(?:\.\d+){1,3})',
+    re.IGNORECASE,
+)
+_AIAS_QMS_CLAUSE_RE = re.compile(
+    r'(?<![\dA-Za-z])(?P<clause>A\.\d+(?:\.\d+){0,3}|\d{1,2}(?:\.\d+){1,3})(?![\dA-Za-z])',
+    re.IGNORECASE,
+)
+_AIAS_QMS_HEADING_RE = re.compile(
+    r'^\s*(?:ข้อ\s*)?(?P<clause>\d{1,2}(?:\.\d+){0,3})(?!\.\d)(?:\s|$|[-–:：])',
+    re.IGNORECASE,
+)
+
+
+def _is_aias_qms_model(model_id: str | None) -> bool:
+    normalized = (model_id or '').strip().lower()
+    return any(hint in normalized for hint in _AIAS_QMS_MODEL_HINTS)
+
+
+def _extract_aias_qms_requested_clause(text: str | None) -> str | None:
+    content = text or ''
+    matches = list(_AIAS_QMS_CLAUSE_HINT_RE.finditer(content)) or list(_AIAS_QMS_CLAUSE_RE.finditer(content))
+    for match in matches:
+        clause = match.group('clause').strip().rstrip(').,:;').upper()
+        if re.fullmatch(r'\d{4}', clause):
+            continue
+        if clause.isdigit() and int(clause) > 10:
+            continue
+        return clause
+    return None
+
+
+def _aias_qms_heading_clause(line: str) -> str | None:
+    match = _AIAS_QMS_HEADING_RE.match(line or '')
+    return match.group('clause') if match else None
+
+
+def _aias_qms_clause_parts(clause: str) -> list[int] | None:
+    if not clause or clause.startswith('A.'):
+        return None
+    try:
+        return [int(part) for part in clause.split('.')]
+    except ValueError:
+        return None
+
+
+def _is_aias_qms_clause_section_stop(candidate: str, requested: str) -> bool:
+    candidate_parts = _aias_qms_clause_parts(candidate)
+    requested_parts = _aias_qms_clause_parts(requested)
+    if not candidate_parts or not requested_parts or candidate_parts == requested_parts:
+        return False
+    if len(candidate_parts) <= len(requested_parts):
+        shared_depth = max(0, len(candidate_parts) - 1)
+        return candidate_parts[:shared_depth] == requested_parts[:shared_depth]
+    return False
+
+
+def _extract_aias_qms_clause_section(content: str | None, clause: str) -> str | None:
+    if not content or not clause or clause.startswith('A.'):
+        return None
+
+    lines = content.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    start_index = None
+    for index, line in enumerate(lines):
+        heading_clause = _aias_qms_heading_clause(line)
+        if heading_clause == clause:
+            start_index = index
+            break
+
+    if start_index is None:
+        return None
+
+    end_index = len(lines)
+    for index in range(start_index + 1, len(lines)):
+        heading_clause = _aias_qms_heading_clause(lines[index])
+        if heading_clause and _is_aias_qms_clause_section_stop(heading_clause, clause):
+            end_index = index
+            break
+
+    section = '\n'.join(lines[start_index:end_index]).strip()
+    if not section:
+        return None
+    return section[:16000]
+
+
+async def _get_aias_qms_file_content(item: dict, user: UserModel) -> tuple[str | None, str | None, str | None]:
+    file_id = item.get('id')
+    name = item.get('name') or item.get('filename')
+    inline_content = item.get('file', {}).get('data', {}).get('content')
+    if inline_content:
+        return file_id, name, inline_content
+
+    if not file_id:
+        return None, name, None
+
+    file_object = await Files.get_file_by_id(file_id)
+    if not file_object:
+        return file_id, name, None
+
+    if not (user.role == 'admin' or file_object.user_id == user.id or await has_access_to_file(file_id, 'read', user)):
+        return file_id, name or file_object.filename, None
+
+    return file_id, name or file_object.filename, (file_object.data or {}).get('content')
+
+
+async def _build_aias_qms_exact_clause_sources(files: list[dict], clause: str, user: UserModel) -> list[dict]:
+    exact_sources = []
+    for item in files:
+        file_id, name, content = await _get_aias_qms_file_content(item, user)
+        section = _extract_aias_qms_clause_section(content, clause)
+        if not section:
+            continue
+
+        source_name = name or file_id or f'uploaded_clause_{clause}'
+        document = (
+            f'[UPLOADED_EVIDENCE_EXACT_CLAUSE: {clause}]\n'
+            f'File: {source_name}\n'
+            f'Instruction: Use this uploaded-file section as primary evidence for document review. '
+            f'Do not replace it with a different ISO clause.\n\n'
+            f'{section}'
+        )
+        exact_sources.append(
+            {
+                'source': {
+                    'type': 'file',
+                    'id': file_id,
+                    'name': f'{source_name} - exact clause {clause}',
+                },
+                'document': [document],
+                'metadata': [
+                    {
+                        'file_id': file_id,
+                        'source': f'{source_name}#exact-clause-{clause}',
+                        'name': source_name,
+                        'clause': clause,
+                        'retrieval': 'exact_uploaded_clause_section',
+                    }
+                ],
+            }
+        )
+    return exact_sources
+
+
+def _aias_qms_attached_file_id(item) -> str | None:
+    """Return the Open WebUI file id represented by an attachment item."""
+    if not isinstance(item, dict):
+        return None
+
+    nested_file = item.get('file')
+    if isinstance(nested_file, dict):
+        file_id = (
+            nested_file.get('id')
+            or nested_file.get('file_id')
+        )
+        if file_id:
+            return str(file_id)
+
+    if item.get('type') == 'file':
+        file_id = (
+            item.get('id')
+            or item.get('file_id')
+        )
+        if file_id:
+            return str(file_id)
+
+    return None
+
+
+async def _aias_qms_get_nemo_file_state(files, user: UserModel):
+    """Return (managed_ids, ready_ids) for NeMo-backed attachments.
+
+    A NeMo-managed file must never fall back to native Open WebUI RAG,
+    even while NeMo is still processing it.
+    """
+    file_ids = []
+
+    for item in files or []:
+        file_id = _aias_qms_attached_file_id(item)
+        if file_id:
+            file_ids.append(file_id)
+
+    unique_file_ids = list(
+        dict.fromkeys(file_ids)
+    )
+
+    if not unique_file_ids:
+        return set(), set()
+
+    file_objects = (
+        await Files.get_files_by_ids(
+            unique_file_ids
+        )
+    ) or []
+
+    managed_ids = set()
+    ready_ids = set()
+
+    for file_item in file_objects:
+        if (
+            user.role != 'admin'
+            and file_item.user_id != user.id
+        ):
+            continue
+
+        nemo = (
+            (file_item.data or {}).get('nemo')
+            or {}
+        )
+
+        collection_id = nemo.get(
+            'collection_id'
+        )
+        document_id = nemo.get(
+            'document_id'
+        )
+
+        if not collection_id or not document_id:
+            continue
+
+        file_id = str(file_item.id)
+
+        managed_ids.add(file_id)
+
+        if (
+            nemo.get('sync_status') == 'ready'
+            and nemo.get('index_ready') is True
+        ):
+            ready_ids.add(file_id)
+
+    return managed_ids, ready_ids
+
+
+async def _aias_get_ready_nemo_file_refs(
+    attached_files: list,
+    user: UserModel,
+    ready_file_ids: set[str] | None = None,
+) -> list[dict]:
+    """Resolve ready NeMo document pointers from attached OpenWebUI files."""
+
+    file_ids = []
+
+    for item in attached_files or []:
+        file_id = _aias_qms_attached_file_id(item)
+
+        if not file_id:
+            continue
+
+        file_id = str(file_id)
+
+        if (
+            ready_file_ids is not None
+            and file_id not in ready_file_ids
+        ):
+            continue
+
+        file_ids.append(file_id)
+
+    file_ids = list(dict.fromkeys(file_ids))
+
+    if not file_ids:
+        return []
+
+    file_rows = await Files.get_files_by_ids(file_ids)
+
+    refs = []
+
+    for file_item in file_rows:
+        if user.role != 'admin' and file_item.user_id != user.id:
+            continue
+
+        nemo = (file_item.data or {}).get('nemo') or {}
+
+        collection_id = str(
+            nemo.get('collection_id') or ''
+        ).strip()
+
+        document_id = str(
+            nemo.get('document_id') or ''
+        ).strip()
+
+        if not collection_id or not document_id:
+            continue
+
+        if (
+            nemo.get('sync_status') != 'ready'
+            or nemo.get('index_ready') is not True
+        ):
+            continue
+
+        refs.append(
+            {
+                'file_id': str(file_item.id),
+                'filename': file_item.filename,
+                'collection_id': collection_id,
+                'document_id': document_id,
+            }
+        )
+
+    return refs
+
+
+async def _aias_retrieve_generic_nemo_sources(
+    query: str,
+    nemo_file_refs: list[dict],
+    top_k: int = 5,
+) -> list[dict]:
+    """Retrieve NeMo evidence for ordinary OpenWebUI models."""
+
+    import asyncio
+    import json
+    import os
+    import urllib.request
+
+    query = str(query or '').strip()
+
+    if not query or not nemo_file_refs:
+        return []
+
+    base_url = str(
+        os.getenv('NEMO_BASE_URL') or ''
+    ).rstrip('/')
+
+    if not base_url:
+        log.error(
+            'AIAS_NEMO_GENERIC_RETRIEVAL '
+            'NEMO_BASE_URL is missing'
+        )
+        return []
+
+    try:
+        top_k = max(1, min(int(top_k), 5))
+    except Exception:
+        top_k = 5
+
+    grouped: dict[str, list[dict]] = {}
+
+    for ref in nemo_file_refs:
+        collection_id = str(
+            ref.get('collection_id') or ''
+        ).strip()
+
+        document_id = str(
+            ref.get('document_id') or ''
+        ).strip()
+
+        if not collection_id or not document_id:
+            continue
+
+        grouped.setdefault(
+            collection_id,
+            [],
+        ).append(ref)
+
+    def extract_items(value):
+        if isinstance(value, list):
+            return value
+
+        if not isinstance(value, dict):
+            return []
+
+        preferred_keys = (
+            'results',
+            'items',
+            'chunks',
+            'retrieved_items',
+            'retrieved_chunks',
+            'reranked_results',
+            'fused_results',
+            'hits',
+            'documents',
+            'evidence',
+            'data',
+        )
+
+        for key in preferred_keys:
+            child = value.get(key)
+
+            if isinstance(child, list):
+                return child
+
+            if isinstance(child, dict):
+                found = extract_items(child)
+                if found:
+                    return found
+
+        # Last-resort nested-dict search.
+        for child in value.values():
+            if isinstance(child, dict):
+                found = extract_items(child)
+                if found:
+                    return found
+
+        return []
+
+    def first_value(*values):
+        for value in values:
+            if value is not None and value != '':
+                return value
+
+        return None
+
+    def post_retrieve(payload):
+        req = urllib.request.Request(
+            f'{base_url}/api/v1/retrieve',
+            data=json.dumps(payload).encode('utf-8'),
+            headers={
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+            },
+            method='POST',
+        )
+
+        with urllib.request.urlopen(
+            req,
+            timeout=60,
+        ) as response:
+            raw = response.read().decode('utf-8')
+
+        return json.loads(raw)
+
+    sources = []
+
+    for collection_id, refs in grouped.items():
+
+        document_ids = list(
+            dict.fromkeys(
+                str(ref['document_id'])
+                for ref in refs
+                if ref.get('document_id')
+            )
+        )
+
+        filename_by_document = {
+            str(ref['document_id']): str(
+                ref.get('filename')
+                or ref['document_id']
+            )
+            for ref in refs
+            if ref.get('document_id')
+        }
+
+        payload = {
+            'query': query,
+            'top_k': top_k,
+            'collection_id': collection_id,
+            'document_ids': document_ids,
+        }
+
+        try:
+            result = await asyncio.to_thread(
+                post_retrieve,
+                payload,
+            )
+
+        except Exception:
+            log.exception(
+                'AIAS_NEMO_GENERIC_RETRIEVAL failed '
+                'collection=%s documents=%s',
+                collection_id,
+                document_ids,
+            )
+            continue
+
+        items = extract_items(result)
+
+        if not items:
+            result_keys = (
+                list(result.keys())
+                if isinstance(result, dict)
+                else []
+            )
+
+            log.warning(
+                'AIAS_NEMO_GENERIC_EMPTY '
+                'collection=%s response_type=%s keys=%s',
+                collection_id,
+                type(result).__name__,
+                result_keys,
+            )
+
+        for index, item in enumerate(items):
+
+            if not isinstance(item, dict):
+                continue
+
+            metadata = item.get('metadata')
+
+            if not isinstance(metadata, dict):
+                metadata = {}
+
+            text = first_value(
+                item.get('text'),
+                item.get('content'),
+                item.get('chunk_text'),
+                item.get('page_content'),
+                item.get('passage'),
+                item.get('snippet'),
+                item.get('document'),
+                metadata.get('text'),
+                metadata.get('content'),
+                metadata.get('page_content'),
+            )
+
+            if isinstance(text, list):
+                text = '\n'.join(
+                    str(value)
+                    for value in text
+                )
+
+            text = str(text or '').strip()
+
+            if not text:
+                continue
+
+            document_id = str(
+                first_value(
+                    item.get('document_id'),
+                    item.get('document'),
+                    item.get('doc_id'),
+                    item.get('_document_id'),
+                    metadata.get('document_id'),
+                    metadata.get('doc_id'),
+                    (
+                        document_ids[0]
+                        if len(document_ids) == 1
+                        else ''
+                    ),
+                )
+                or ''
+            )
+
+            page = first_value(
+                item.get('page'),
+                item.get('page_number'),
+                item.get('page_index'),
+                item.get('page_idx'),
+                metadata.get('page'),
+                metadata.get('page_number'),
+                metadata.get('page_index'),
+            )
+
+            score = first_value(
+                item.get('score'),
+                item.get('rerank_score'),
+                item.get('similarity'),
+                item.get('_score'),
+                metadata.get('score'),
+            )
+
+            filename = first_value(
+                item.get('filename'),
+                item.get('file_name'),
+                metadata.get('filename'),
+                metadata.get('file_name'),
+                filename_by_document.get(document_id),
+                next(
+                    iter(filename_by_document.values()),
+                    'NeMo document',
+                ),
+            )
+
+            chunk_id = first_value(
+                item.get('winning_chunk_id'),
+                item.get('chunk_id'),
+                item.get('id'),
+                metadata.get('winning_chunk_id'),
+                metadata.get('chunk_id'),
+                index,
+            )
+
+            source_id = (
+                f'nemo:{collection_id}:'
+                f'{document_id or "document"}:'
+                f'{chunk_id}'
+            )
+
+            source_metadata = {
+                'source': source_id,
+                'name': str(filename),
+                'filename': str(filename),
+                'collection_id': collection_id,
+                'document_id': document_id,
+                'chunk_id': str(chunk_id),
+                'chunk_ids': item.get('chunk_ids') or [],
+                'retrieval': 'nemo',
+            }
+
+            if page is not None:
+                source_metadata['page'] = page
+
+            if score is not None:
+                source_metadata['score'] = score
+
+            sources.append(
+                {
+                    'source': {
+                        'id': source_id,
+                        'name': str(filename),
+                    },
+                    'document': [text],
+                    'metadata': [source_metadata],
+                }
+            )
+
+    return sources
+
+
 async def chat_completion_files_handler(
     request: Request, body: dict, extra_params: dict, user: UserModel
 ) -> tuple[dict, dict[str, list]]:
@@ -1961,11 +2577,98 @@ async def chat_completion_files_handler(
     sources = []
 
     if files := body.get('metadata', {}).get('files', None):
+        user_message = get_last_user_message(body['messages']) or ''
+        is_qms_audit = _is_aias_qms_model(body.get('model'))
+
+        nemo_managed_file_ids = set()
+        nemo_ready_file_ids = set()
+
+        # NeMo attachment detection is model-agnostic.
+        (
+            nemo_managed_file_ids,
+            nemo_ready_file_ids,
+        ) = await _aias_qms_get_nemo_file_state(
+            files,
+            user,
+        )
+
+        normalized_model_id = str(
+            body.get('model') or ''
+        ).strip().lower()
+
+        # These two backends already consume nemo_file_refs themselves.
+        native_nemo_ref_model = normalized_model_id in {
+            'qms-audit',
+            'qms-deepagent-audit',
+            'aias-qms-deepagent',
+        }
+
+        # NeMo-managed evidence must not be sent through native
+        # Open WebUI retrieval. Any non-NeMo attachments retain
+        # the existing Open WebUI behavior.
+        native_files = [
+            item
+            for item in files
+            if (
+                _aias_qms_attached_file_id(item)
+                not in nemo_managed_file_ids
+            )
+        ]
+
+        if is_qms_audit and nemo_managed_file_ids:
+            log.warning(
+                'AIAS_NEMO_NATIVE_RAG_BYPASS '
+                'model=%s attached=%s nemo_managed=%s '
+                'nemo_ready=%s native_files=%s',
+                body.get('model'),
+                len(files),
+                len(nemo_managed_file_ids),
+                len(nemo_ready_file_ids),
+                len(native_files),
+            )
+
+        requested_clause = (
+            _extract_aias_qms_requested_clause(user_message)
+            if is_qms_audit
+            else None
+        )
+
         # Check if all files are in full context mode
-        all_full_context = all(item.get('context') == 'full' for item in files)
+        # all_full_context = all(item.get('context') == 'full' for item in files)
+        # new check if all files are in full context mode
+
+
+        force_full_context = (
+            is_qms_audit
+            and bool(native_files)
+        )
+
+        all_full_context = (
+            force_full_context
+            or (
+                bool(native_files)
+                and all(
+                    item.get('context') == 'full'
+                    for item in native_files
+                )
+            )
+        )
+
+        log.warning(
+            'FULL_CONTEXT_CHECK model=%s is_qms_audit=%s '
+            'force_full_context=%s all_full_context=%s '
+            'files=%s native_files=%s nemo_managed=%s',
+            body.get('model'),
+            is_qms_audit,
+            force_full_context,
+            all_full_context,
+            len(files),
+            len(native_files),
+            len(nemo_managed_file_ids),
+        )
 
         queries = []
-        if not all_full_context:
+        if native_files and not all_full_context:
             try:
                 queries_response = await generate_queries(
                     request,
@@ -2006,33 +2709,129 @@ async def chat_completion_files_handler(
                 }
             )
 
-        if len(queries) == 0:
-            queries = [get_last_user_message(body['messages']) or '']
+        if native_files and len(queries) == 0:
+            queries = [user_message]
 
-        try:
-            # Directly await async get_sources_from_items (no thread needed - fully async now)
-            sources = await get_sources_from_items(
-                request=request,
-                items=files,
-                queries=queries,
-                embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
-                    query, prefix=prefix, user=user
-                ),
-                k=request.app.state.config.TOP_K,
-                reranking_function=(
-                    (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
-                    if request.app.state.RERANKING_FUNCTION
-                    else None
-                ),
-                k_reranker=request.app.state.config.TOP_K_RERANKER,
-                r=request.app.state.config.RELEVANCE_THRESHOLD,
-                hybrid_bm25_weight=request.app.state.config.HYBRID_BM25_WEIGHT,
-                hybrid_search=request.app.state.config.ENABLE_RAG_HYBRID_SEARCH,
-                full_context=all_full_context or request.app.state.config.RAG_FULL_CONTEXT,
-                user=user,
-            )
-        except Exception as e:
-            log.exception(e)
+        if native_files and requested_clause:
+            exact_clause_queries = [
+                f'ข้อ {requested_clause}',
+                f'clause {requested_clause}',
+                user_message,
+            ]
+            queries = list(dict.fromkeys(exact_clause_queries + queries))
+
+        if native_files:
+            try:
+                # Native Open WebUI retrieval is retained only for
+                # attachments which are not managed by NeMo.
+                sources = await get_sources_from_items(
+                    request=request,
+                    items=native_files,
+                    queries=queries,
+                    embedding_function=lambda query, prefix: request.app.state.EMBEDDING_FUNCTION(
+                        query, prefix=prefix, user=user
+                    ),
+                    k=request.app.state.config.TOP_K,
+                    reranking_function=(
+                        (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
+                        if request.app.state.RERANKING_FUNCTION
+                        else None
+                    ),
+                    k_reranker=request.app.state.config.TOP_K_RERANKER,
+                    r=request.app.state.config.RELEVANCE_THRESHOLD,
+                    hybrid_bm25_weight=request.app.state.config.HYBRID_BM25_WEIGHT,
+                    hybrid_search=request.app.state.config.ENABLE_RAG_HYBRID_SEARCH,
+                    full_context=all_full_context or request.app.state.config.RAG_FULL_CONTEXT,
+                    user=user,
+                )
+            except Exception as e:
+                log.exception(e)
+
+        # Generic models retrieve NeMo evidence here.
+        # qms-audit and qms-deepagent-audit are excluded to avoid double retrieval.
+        if nemo_ready_file_ids and not native_nemo_ref_model:
+            try:
+                nemo_file_refs = await _aias_get_ready_nemo_file_refs(
+                    files,
+                    user,
+                    nemo_ready_file_ids,
+                )
+
+                nemo_sources = await _aias_retrieve_generic_nemo_sources(
+                    user_message,
+                    nemo_file_refs,
+                    top_k=5,
+                )
+
+                if nemo_sources:
+                    sources = list(sources or []) + list(nemo_sources)
+
+                log.warning(
+                    'AIAS_NEMO_GENERIC_RETRIEVAL '
+                    'model=%s refs=%s sources=%s',
+                    body.get('model'),
+                    len(nemo_file_refs),
+                    len(nemo_sources),
+                )
+
+            except Exception as e:
+                log.exception(
+                    'AIAS_NEMO_GENERIC_RETRIEVAL_ERROR '
+                    'model=%s error=%s',
+                    body.get('model'),
+                    e,
+                )
+
+        source_count = len(sources or [])
+
+        document_count = sum(
+            len(source.get('document') or [])
+            for source in sources or []
+        )
+
+        total_chars = sum(
+            len(str(document or ''))
+            for source in sources or []
+            for document in source.get('document') or []
+        )
+
+        log.warning(
+            'QMS_FILE_CONTEXT model=%s full_context=%s '
+            'source_count=%s document_count=%s total_chars=%s',
+            body.get('model'),
+            all_full_context,
+            source_count,
+            document_count,
+            total_chars,
+        )
+
+        if requested_clause and native_files:
+            try:
+                exact_sources = await _build_aias_qms_exact_clause_sources(
+                    native_files,
+                    requested_clause,
+                    user,
+                )
+                if exact_sources:
+                    sources = exact_sources + (sources or [])
+                    metadata = body.setdefault('metadata', {})
+                    metadata['aias_requested_clause'] = requested_clause
+                    metadata['aias_exact_uploaded_clause_evidence'] = True
+                    await __event_emitter__(
+                        {
+                            'type': 'status',
+                            'data': {
+                                'action': 'exact_clause_section_found',
+                                'clause': requested_clause,
+                                'count': len(exact_sources),
+                                'done': False,
+                            },
+                        }
+                    )
+                else:
+                    body.setdefault('metadata', {})['aias_exact_uploaded_clause_evidence'] = False
+            except Exception as e:
+                log.exception(e)
 
         log.debug(f'rag_contexts:sources: {sources}')
 
@@ -2051,16 +2850,33 @@ async def chat_completion_files_handler(
                 unique_ids.add(_id)
 
         sources_count = len(unique_ids)
-        await __event_emitter__(
-            {
-                'type': 'status',
-                'data': {
-                    'action': 'sources_retrieved',
-                    'count': sources_count,
-                    'done': True,
-                },
-            }
+
+        suppress_nemo_zero_source_status = (
+            is_qms_audit
+            and bool(nemo_managed_file_ids)
+            and not native_files
+            and sources_count == 0
         )
+
+        if suppress_nemo_zero_source_status:
+            log.warning(
+                'AIAS_NEMO_SUPPRESS_NATIVE_ZERO_SOURCE_STATUS '
+                'model=%s nemo_managed=%s nemo_ready=%s',
+                body.get('model'),
+                len(nemo_managed_file_ids),
+                len(nemo_ready_file_ids),
+            )
+        else:
+            await __event_emitter__(
+                {
+                    'type': 'status',
+                    'data': {
+                        'action': 'sources_retrieved',
+                        'count': sources_count,
+                        'done': True,
+                    },
+                }
+            )
 
     return body, {'sources': sources}
 

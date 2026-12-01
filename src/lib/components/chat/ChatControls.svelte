@@ -24,6 +24,7 @@
 	} from '$lib/stores';
 
 	import { uploadFile } from '$lib/apis/files';
+	import { waitForRagFlowUploadReady } from '$lib/utils/ragflowUploadStatus';
 	import { toast } from 'svelte-sonner';
 
 	import Controls from './Controls/Controls.svelte';
@@ -149,6 +150,23 @@
 					collection_name: uploaded?.meta?.collection_name
 				};
 				files = files;
+			}
+
+			if (uploaded?.data?.ragflow) {
+				await waitForRagFlowUploadReady(localStorage.token, uploaded.id, (latest, processing) => {
+					const idx = files.findIndex((f) => f.itemId === tempItemId);
+					if (idx === -1 || !latest) {
+						return;
+					}
+
+					files[idx] = {
+						...files[idx],
+						status: processing ? 'uploading' : 'uploaded',
+						file: latest,
+						collection_name: latest?.meta?.collection_name
+					};
+					files = files;
+				});
 			}
 			toast.success($i18n.t('File attached to chat'));
 		} catch (e) {

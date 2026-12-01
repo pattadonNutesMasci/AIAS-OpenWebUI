@@ -1520,6 +1520,20 @@ async def get_models(request: Request, refresh: bool = False, user=Depends(get_v
 
     models = await get_filtered_models(models, user)
 
+    # AIAS production UI:
+    # expose only the production DeepAgent in the model selector.
+    # This does NOT remove backend/provider models such as qwen3.8:27b.
+    _AIAS_VISIBLE_CHAT_MODELS = {
+        "aias-qms-deepagent",
+    }
+
+    models = [
+        model
+        for model in models
+        if str(model.get("id", "")).strip()
+        in _AIAS_VISIBLE_CHAT_MODELS
+    ]
+
     log.debug(
         f'/api/models returned filtered models accessible to the user: {json.dumps([model.get("id") for model in models])}'
     )

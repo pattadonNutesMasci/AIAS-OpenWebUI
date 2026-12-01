@@ -12,7 +12,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG-main}
+    image: open-webui-aias:k7-native-nemo
     container_name: open-webui
     volumes:
       - open-webui:/app/backend/data
@@ -22,6 +22,21 @@ services:
       - ${OPEN_WEBUI_PORT-3000}:8080
     environment:
       - 'OLLAMA_BASE_URL=http://host.docker.internal:8001'
+      - 'ENABLE_OPENAI_API=True'
+      - 'OPENAI_API_BASE_URLS=http://host.docker.internal:8002/v1'
+      - 'OPENAI_API_KEYS=dummy'
+      - 'RAGFLOW_SYNC_ON_UPLOAD=${RAGFLOW_SYNC_ON_UPLOAD-false}'
+      - 'RAGFLOW_BASE_URL=${RAGFLOW_BASE_URL-http://host.docker.internal:9380}'
+      - 'RAGFLOW_API_KEY=${RAGFLOW_API_KEY-}'
+      - 'RAGFLOW_DATASET_ID=${RAGFLOW_DATASET_ID-}'
+      - 'RAGFLOW_AUTO_PARSE=${RAGFLOW_AUTO_PARSE-true}'
+      - 'RAGFLOW_STATUS_POLL_INTERVAL_SECONDS=${RAGFLOW_STATUS_POLL_INTERVAL_SECONDS-3}'
+      - 'RAGFLOW_STATUS_POLL_TIMEOUT_SECONDS=${RAGFLOW_STATUS_POLL_TIMEOUT_SECONDS-300}'
+      - 'NEMO_SYNC_ON_UPLOAD=${NEMO_SYNC_ON_UPLOAD-true}'
+      - 'NEMO_BASE_URL=${NEMO_BASE_URL-http://host.docker.internal:8010}'
+      - 'NEMO_UPLOAD_TIMEOUT_SECONDS=${NEMO_UPLOAD_TIMEOUT_SECONDS-120}'
+      - 'NEMO_STATUS_POLL_INTERVAL_SECONDS=${NEMO_STATUS_POLL_INTERVAL_SECONDS-3}'
+      - 'NEMO_STATUS_POLL_TIMEOUT_SECONDS=${NEMO_STATUS_POLL_TIMEOUT_SECONDS-3600}'
       - 'WEBUI_NAME=AIAS'
       - 'WEBUI_SECRET_KEY='
     extra_hosts:

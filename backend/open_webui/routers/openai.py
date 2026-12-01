@@ -34,6 +34,7 @@ from open_webui.env import (
 )
 from open_webui.internal.db import get_async_session
 from open_webui.models.access_grants import AccessGrants
+from open_webui.models.files import Files
 from open_webui.models.groups import Groups
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel
@@ -78,6 +79,124 @@ _STRIP_PROXY_HEADERS = frozenset({'Content-Encoding', 'Content-Length', 'Transfe
 def _clean_proxy_headers(raw_headers) -> dict:
     """Return a copy of *raw_headers* with stale encoding headers removed."""
     return {k: v for k, v in raw_headers.items() if k not in _STRIP_PROXY_HEADERS}
+
+
+def _collect_file_ids_from_items(items) -> list[str]:
+    file_ids = []
+
+    if not isinstance(items, list):
+        return file_ids
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+
+        nested_file = item.get('file')
+        if isinstance(nested_file, dict):
+            file_id = nested_file.get('id') or nested_file.get('file_id')
+            if file_id:
+                file_ids.append(str(file_id))
+
+        if item.get('type') == 'file':
+            file_id = item.get('id') or item.get('file_id')
+            if file_id:
+                file_ids.append(str(file_id))
+
+    return file_ids
+
+
+async def _collect_ragflow_file_refs(metadata: dict | None, user: UserModel) -> list[dict]:
+    """Return RAGFlow document pointers for files attached to the current chat turn."""
+    if not metadata:
+        return []
+
+    file_ids = []
+    file_ids.extend(_collect_file_ids_from_items(metadata.get('files')))
+
+    user_message = metadata.get('user_message') or {}
+    if isinstance(user_message, dict):
+        file_ids.extend(_collect_file_ids_from_items(user_message.get('files')))
+
+    unique_file_ids = list(dict.fromkeys(file_ids))
+    if not unique_file_ids:
+        return []
+
+    files = await Files.get_files_by_ids(unique_file_ids)
+    refs = []
+
+    for file_item in files:
+        if user.role != 'admin' and file_item.user_id != user.id:
+            continue
+
+        ragflow = (file_item.data or {}).get('ragflow') or {}
+        document_id = ragflow.get('document_id')
+        dataset_id = ragflow.get('dataset_id')
+
+        if not document_id or not dataset_id:
+            continue
+
+        refs.append(
+            {
+                'file_id': file_item.id,
+                'filename': file_item.filename,
+                'dataset_id': dataset_id,
+                'document_id': document_id,
+                'sync_status': ragflow.get('sync_status'),
+                'parse_status': ragflow.get('parse_status'),
+            }
+        )
+
+    return refs
+
+
+async def _collect_nemo_file_refs(metadata: dict | None, user: UserModel) -> list[dict]:
+    """Return NeMo document pointers for files attached to the current chat turn."""
+    if not metadata:
+        return []
+
+    file_ids = []
+    file_ids.extend(_collect_file_ids_from_items(metadata.get('files')))
+
+    user_message = metadata.get('user_message') or {}
+    if isinstance(user_message, dict):
+        file_ids.extend(_collect_file_ids_from_items(user_message.get('files')))
+
+    unique_file_ids = list(dict.fromkeys(file_ids))
+    if not unique_file_ids:
+        return []
+
+    files = await Files.get_files_by_ids(unique_file_ids)
+    refs = []
+
+    for file_item in files:
+        if user.role != 'admin' and file_item.user_id != user.id:
+            continue
+
+        nemo = (file_item.data or {}).get('nemo') or {}
+
+        collection_id = nemo.get('collection_id')
+        document_id = nemo.get('document_id')
+
+        if not collection_id or not document_id:
+            continue
+
+        refs.append(
+            {
+                'file_id': file_item.id,
+                'filename': file_item.filename,
+                'collection_id': collection_id,
+                'document_id': document_id,
+                'sync_status': nemo.get('sync_status'),
+                'status': nemo.get('status'),
+                'stage': nemo.get('stage'),
+                'pages': nemo.get('pages'),
+                'chunks': nemo.get('chunks'),
+                'index_ready': nemo.get('index_ready'),
+                'error': nemo.get('error'),
+            }
+        )
+
+    return refs
 
 
 async def send_get_request(
@@ -1201,6 +1320,31 @@ async def generate_chat_completion(
                 message['content'] = ''.join(
                     part.get('text', '') for part in message['content'] if part.get('type') in ('input_text', 'text')
                 )
+
+
+    qms_model_id = str(payload.get('model', '')).strip().lower()
+    if qms_model_id in ('qms-audit', 'qms-deepagent-audit', 'aias-qms-deepagent'):
+        ragflow_file_refs = (
+            await _collect_ragflow_file_refs(metadata, user)
+            if qms_model_id == 'qms-audit'
+            else []
+        )
+        nemo_file_refs = await _collect_nemo_file_refs(metadata, user)
+
+        if ragflow_file_refs:
+            payload['ragflow_file_refs'] = ragflow_file_refs
+            payload.setdefault('metadata', {})['ragflow_file_refs'] = ragflow_file_refs
+
+        if nemo_file_refs:
+            payload['nemo_file_refs'] = nemo_file_refs
+            payload.setdefault('metadata', {})['nemo_file_refs'] = nemo_file_refs
+
+        log.debug(
+            'Prepared %s payload with %d RAGFlow file refs and %d NeMo file refs',
+            qms_model_id,
+            len(ragflow_file_refs),
+            len(nemo_file_refs),
+        )
 
     payload = json.dumps(payload)
 

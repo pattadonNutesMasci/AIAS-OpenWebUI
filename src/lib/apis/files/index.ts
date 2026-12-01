@@ -76,7 +76,7 @@ export const uploadFile = async (
 								}
 
 								if (res?.data) {
-									res.data = data;
+									res.data = { ...res.data, ...data };
 								}
 							}
 						}

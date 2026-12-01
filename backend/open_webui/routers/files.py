@@ -24,6 +24,16 @@ from fastapi.responses import FileResponse, StreamingResponse
 from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL, STORAGE_LOCAL_CACHE, STORAGE_PROVIDER, UPLOAD_DIR
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import get_async_db_context, get_async_session
+from open_webui.integrations.ragflow_client import (
+    get_ragflow_sync_config,
+    upload_document_to_ragflow,
+    wait_for_ragflow_document_ready,
+)
+from open_webui.integrations.nemo_client import (
+    get_nemo_sync_config,
+    upload_document_to_nemo,
+    wait_for_nemo_document_ready,
+)
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.channels import Channels
 from open_webui.models.chats import Chats
@@ -103,6 +113,162 @@ def _cleanup_local_cache(file_path: str) -> None:
             log.debug(f'Cleaned up local cache: {local_path}')
     except OSError as e:
         log.warning(f'Failed to clean up local cache for {file_path}: {e}')
+
+
+async def sync_uploaded_file_to_ragflow(
+    *,
+    file_path: str,
+    file_item,
+    file_metadata: dict,
+    user,
+):
+    config = get_ragflow_sync_config()
+    if not config.enabled:
+        return
+
+    await Files.update_file_data_by_id(
+        file_item.id,
+        {
+            'ragflow': {
+                'sync_status': 'uploading',
+                'dataset_id': config.dataset_id or None,
+            }
+        },
+    )
+
+    try:
+        resolved_path = await asyncio.to_thread(Storage.get_file, file_path)
+        result = await upload_document_to_ragflow(
+            file_path=resolved_path,
+            filename=file_item.filename,
+            content_type=(file_item.meta or {}).get('content_type'),
+            metadata={
+                'openwebui_file_id': file_item.id,
+                'openwebui_user_id': user.id,
+                'openwebui_user_email': getattr(user, 'email', None),
+                'file_hash': (file_item.meta or {}).get('file_hash'),
+                'metadata': file_metadata or {},
+            },
+            config=config,
+        )
+        await Files.update_file_data_by_id(file_item.id, {'ragflow': result})
+
+        document_id = result.get('document_id')
+        if document_id and result.get('parse_status') == 'started':
+            await wait_for_ragflow_document_ready(
+                document_id=document_id,
+                config=config,
+                on_status=lambda status: Files.update_file_data_by_id(file_item.id, {'ragflow': status}),
+            )
+    except Exception as e:
+        log.exception(f'Failed to sync file {file_item.id} to RAGFlow')
+        await Files.update_file_data_by_id(
+            file_item.id,
+            {
+                'ragflow': {
+                    'sync_status': 'failed',
+                    'dataset_id': config.dataset_id or None,
+                    'error': str(e),
+                }
+            },
+        )
+
+
+
+async def sync_uploaded_file_to_nemo(
+    *,
+    file_path: str,
+    file_item,
+    collection_id: str,
+):
+    config = get_nemo_sync_config()
+
+    await Files.update_file_data_by_id(
+        file_item.id,
+        {
+            'nemo': {
+                'sync_status': 'uploading',
+                'collection_id':
+                    collection_id,
+            }
+        },
+    )
+
+    try:
+        resolved_path = await asyncio.to_thread(
+            Storage.get_file,
+            file_path,
+        )
+
+        result = await upload_document_to_nemo(
+            file_path=resolved_path,
+            filename=file_item.filename,
+            content_type=(
+                file_item.meta or {}
+            ).get('content_type'),
+            collection_id=collection_id,
+            config=config,
+        )
+
+        await Files.update_file_data_by_id(
+            file_item.id,
+            {
+                'nemo': result
+            },
+        )
+
+        document_id = result.get(
+            'document_id'
+        )
+
+        if (
+            document_id
+            and result.get('sync_status')
+            not in {
+                'failed',
+                'skipped',
+            }
+        ):
+            await wait_for_nemo_document_ready(
+                collection_id=
+                    collection_id,
+                document_id=
+                    document_id,
+                config=config,
+                on_status=lambda value:
+                    Files.update_file_data_by_id(
+                        file_item.id,
+                        {
+                            'nemo': value
+                        },
+                    ),
+            )
+
+    except Exception as e:
+        log.exception(
+            'Failed to sync file %s to NeMo',
+            file_item.id,
+        )
+
+        await Files.update_file_data_by_id(
+            file_item.id,
+            {
+                'nemo': {
+                    'sync_status':
+                        'failed',
+                    'collection_id':
+                        collection_id,
+                    'error':
+                        str(e),
+                }
+            },
+        )
+
+    finally:
+        _cleanup_local_cache(
+            file_path
+        )
+
 
 
 async def process_uploaded_file(
@@ -268,7 +434,63 @@ async def upload_file_handler(
         # Remove the leading dot from the file extension and lowercase it
         file_extension = file_extension[1:].lower() if file_extension else ''
 
-        if process and request.app.state.config.ALLOWED_FILE_EXTENSIONS:
+        nemo_config = get_nemo_sync_config()
+
+        nemo_requested = (
+            file_metadata.get(
+                'aias_nemo'
+            )
+            is True
+        )
+
+        nemo_collection_id = str(
+            file_metadata.get(
+                'nemo_collection_id'
+            )
+            or ''
+        ).strip()
+
+        if nemo_requested:
+            if not nemo_config.enabled:
+                raise HTTPException(
+                    status_code=
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=
+                        'AIAS NeMo ingestion is disabled',
+                )
+
+            if not nemo_config.base_url:
+                raise HTTPException(
+                    status_code=
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=
+                        'NEMO_BASE_URL is not configured',
+                )
+
+            if not nemo_collection_id:
+                raise HTTPException(
+                    status_code=
+                        status.HTTP_400_BAD_REQUEST,
+                    detail=
+                        'nemo_collection_id is required',
+                )
+
+            if file_extension != 'pdf':
+                raise HTTPException(
+                    status_code=
+                        status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                    detail=
+                        'AIAS NeMo v0.1 supports PDF only',
+                )
+
+        use_nemo = nemo_requested
+
+        effective_process = (
+            process
+            and not use_nemo
+        )
+
+        if effective_process and request.app.state.config.ALLOWED_FILE_EXTENSIONS:
             request.app.state.config.ALLOWED_FILE_EXTENSIONS = [
                 ext for ext in request.app.state.config.ALLOWED_FILE_EXTENSIONS if ext
             ]
@@ -298,6 +520,33 @@ async def upload_file_handler(
         # SHA-256 of raw uploaded bytes for incremental sync diffing.
         # If the client pre-computed and sent file_hash, use that.
         file_hash = file_metadata.get('file_hash') or hashlib.sha256(contents).hexdigest()
+        ragflow_config = get_ragflow_sync_config()
+
+        initial_file_data = {
+            **(
+                {'status': 'pending'}
+                if effective_process
+                else {}
+            ),
+        }
+
+        if (
+            ragflow_config.enabled
+            and not use_nemo
+        ):
+            initial_file_data['ragflow'] = {
+                'sync_status': 'uploading',
+                'dataset_id':
+                    ragflow_config.dataset_id
+                    or None,
+            }
+
+        if use_nemo:
+            initial_file_data['nemo'] = {
+                'sync_status': 'uploading',
+                'collection_id':
+                    nemo_collection_id,
+            }
 
         file_item = await Files.insert_new_file(
             user.id,
@@ -306,9 +555,7 @@ async def upload_file_handler(
                     'id': id,
                     'filename': name,
                     'path': file_path,
-                    'data': {
-                        **({'status': 'pending'} if process else {}),
-                    },
+                    'data': initial_file_data,
                     'meta': {
                         'name': name,
                         'content_type': (file.content_type if isinstance(file.content_type, str) else None),
@@ -326,7 +573,30 @@ async def upload_file_handler(
             if channel:
                 await Channels.add_file_to_channel_by_id(channel.id, file_item.id, user.id, db=db)
 
-        if process:
+        if (
+            ragflow_config.enabled
+            and not use_nemo
+        ):
+            asyncio.create_task(
+                sync_uploaded_file_to_ragflow(
+                    file_path=file_path,
+                    file_item=file_item,
+                    file_metadata=file_metadata,
+                    user=user,
+                )
+            )
+
+        if use_nemo:
+            asyncio.create_task(
+                sync_uploaded_file_to_nemo(
+                    file_path=file_path,
+                    file_item=file_item,
+                    collection_id=
+                        nemo_collection_id,
+                )
+            )
+
+        if effective_process:
             if background_tasks and process_in_background:
                 background_tasks.add_task(
                     process_uploaded_file,

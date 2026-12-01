@@ -95,6 +95,7 @@
 	import { getTools } from '$lib/apis/tools';
 	import { getSkills } from '$lib/apis/skills';
 	import { uploadFile } from '$lib/apis/files';
+	import { waitForRagFlowUploadReady } from '$lib/utils/ragflowUploadStatus';
 	import { createOpenAITextStream } from '$lib/apis/streaming';
 	import { getFunctions } from '$lib/apis/functions';
 	import { updateFolderById } from '$lib/apis/folders';
@@ -1013,6 +1014,19 @@
 			fileItem.url = `${uploadedFile.id}`;
 
 			files = files;
+
+			if (uploadedFile?.data?.ragflow) {
+				await waitForRagFlowUploadReady(localStorage.token, uploadedFile.id, (latest, processing) => {
+					if (!latest) {
+						return;
+					}
+
+					fileItem.status = processing ? 'uploading' : 'uploaded';
+					fileItem.file = latest;
+					fileItem.collection_name = latest?.meta?.collection_name;
+					files = files;
+				});
+			}
 			toast.success($i18n.t('File uploaded successfully'));
 		} catch (e) {
 			console.error('Error uploading file:', e);

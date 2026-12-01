@@ -54,6 +54,8 @@
 		getWeekday
 	} from '$lib/utils';
 	import { uploadFile } from '$lib/apis/files';
+	import { waitForRagFlowUploadReady } from '$lib/utils/ragflowUploadStatus';
+	import { waitForNemoUploadReady } from '$lib/utils/nemoUploadStatus';
 	import { generateAutoCompletion } from '$lib/apis';
 	import { deleteFileById } from '$lib/apis/files';
 	import { getChatById } from '$lib/apis/chats';
@@ -596,6 +598,8 @@
 		}
 	};
 
+	const nemoUploadCollectionId = `owui_${uuidv4().replace(/-/g, '')}`;
+
 	const uploadFileHandler = async (file, process = true, itemData = {}) => {
 		if ($_user?.role !== 'admin' && !($_user?.permissions?.chat?.file_upload ?? true)) {
 			toast.error($i18n.t('You do not have permission to upload files.'));
@@ -631,19 +635,47 @@
 
 		if (!$temporaryChatEnabled) {
 			try {
-				// If the file is an audio file, provide the language for STT.
-				let metadata = null;
+				// All PDF uploads are managed by NeMo regardless of selected model.
+				// Retrieval routing is decided server-side.
+				const useNemo =
+				        file.type === 'application/pdf' ||
+				        file.name.toLowerCase().endsWith('.pdf');
+
+				let metadata: any = {};
+
+				// Preserve existing STT metadata behavior.
 				if (
 					(file.type.startsWith('audio/') || file.type.startsWith('video/')) &&
 					$settings?.audio?.stt?.language
 				) {
-					metadata = {
-						language: $settings?.audio?.stt?.language
-					};
+					metadata.language =
+						$settings?.audio?.stt?.language;
 				}
 
-				// During the file upload, file content is automatically extracted.
-				const uploadedFile = await uploadFile(localStorage.token, file, metadata, process);
+				if (useNemo) {
+					metadata.aias_nemo = true;
+					metadata.nemo_collection_id =
+						nemoUploadCollectionId;
+				}
+
+				if (Object.keys(metadata).length === 0) {
+					metadata = null;
+				}
+
+				const effectiveProcess =
+					useNemo
+						? false
+						: process;
+
+				// NeMo has its own processing lifecycle.
+				// Do not open Open WebUI's native process stream.
+				const uploadedFile = await uploadFile(
+					localStorage.token,
+					file,
+					metadata,
+					effectiveProcess,
+					!useNemo
+				);
 
 				if (uploadedFile) {
 					console.log('File upload completed:', {
@@ -666,6 +698,67 @@
 					fileItem.url = `${uploadedFile.id}`;
 
 					files = files;
+
+					if (uploadedFile?.data?.nemo) {
+						const latest = await waitForNemoUploadReady(
+							localStorage.token,
+							uploadedFile.id,
+							(latest, processing) => {
+								if (!latest) {
+									return;
+								}
+
+								fileItem.file = latest;
+								fileItem.status =
+									processing
+										? 'uploading'
+										: 'uploaded';
+
+								fileItem.collection_name =
+									latest?.meta?.collection_name ||
+									latest?.collection_name;
+
+								fileItem.content_type =
+									latest?.meta?.content_type ||
+									latest?.content_type;
+
+								files = files;
+							}
+						);
+
+						const nemo =
+							latest?.data?.nemo;
+
+						if (!(
+							nemo?.sync_status === 'ready' &&
+							nemo?.index_ready === true
+						)) {
+							throw new Error(
+								String(
+									nemo?.error?.message ??
+									nemo?.error ??
+									`NeMo ingestion ended with status ${nemo?.sync_status ?? 'unknown'}`
+								)
+							);
+						}
+
+						fileItem.file = latest;
+						fileItem.status = 'uploaded';
+						files = files;
+
+					} else if (uploadedFile?.data?.ragflow) {
+						await waitForRagFlowUploadReady(localStorage.token, uploadedFile.id, (latest, processing) => {
+							if (!latest) {
+								return;
+							}
+
+							fileItem.file = latest;
+							fileItem.status = processing ? 'uploading' : 'uploaded';
+							fileItem.collection_name = latest?.meta?.collection_name || latest?.collection_name;
+							fileItem.content_type = latest?.meta?.content_type || latest?.content_type;
+							files = files;
+						});
+					}
 				} else {
 					files = files.filter((item) => item?.itemId !== tempItemId);
 				}
