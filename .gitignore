@@ -318,3 +318,11 @@ static/_backup_openwebui_icons/
 # MASCI local backup files
 static/_backup_openwebui_icons/
 *.bak
+
+# AIAS private and runtime files
+/.env
+/.env.*
+!/.env.example
+*.backup*
+*.pre-k7-*
+/freezes/
